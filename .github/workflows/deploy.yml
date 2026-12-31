@@ -1,0 +1,553 @@
+name: Deploy to server
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要部署的分支 / 标签 / SHA（留空则使用当前 ref）'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate configuration & preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
+      image_tag: ${{ steps.revision.outputs.image_tag }}
+      runner: ${{ steps.preflight.outputs.runner }}
+      platform: ${{ steps.preflight.outputs.platform }}
+      server_ip: ${{ steps.config.outputs.server_ip }}
+      record_type: ${{ steps.config.outputs.record_type }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Resolve revision
+        id: revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          image_tag="deploy-${sha:0:7}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${image_tag}" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${sha} as new-api:${image_tag}"
+
+      - name: Validate configuration
+        id: config
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_DOMAIN: ${{ secrets.DEPLOY_DOMAIN }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          DEPLOY_DB_PASSWORD: ${{ secrets.DEPLOY_DB_PASSWORD }}
+          DEPLOY_REDIS_PASSWORD: ${{ secrets.DEPLOY_REDIS_PASSWORD }}
+          DEPLOY_SESSION_SECRET: ${{ secrets.DEPLOY_SESSION_SECRET }}
+          DEPLOY_SERVER_IP: ${{ secrets.DEPLOY_SERVER_IP }}
+          CF_ZONE_ID: ${{ vars.CF_ZONE_ID }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          DEPLOY_HOST_PORT: ${{ vars.DEPLOY_HOST_PORT }}
+        run: |
+          set -euo pipefail
+
+          missing=()
+          for name in DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KEY DEPLOY_DOMAIN \
+                      CF_API_TOKEN DEPLOY_DB_PASSWORD DEPLOY_REDIS_PASSWORD \
+                      DEPLOY_SESSION_SECRET CF_ZONE_ID; do
+            if [ -z "${!name:-}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::缺少必填配置（Secret / Variable）: ${missing[*]}"
+            exit 1
+          fi
+
+          if ! [[ "$DEPLOY_DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]; then
+            echo "::error::DEPLOY_DOMAIN 必须是 FQDN（不含协议、端口和路径）: ${DEPLOY_DOMAIN}"
+            exit 1
+          fi
+          if ! [[ "$DEPLOY_SSH_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::DEPLOY_SSH_USER 含有非法字符"
+            exit 1
+          fi
+          if ! [[ "$DEPLOY_SSH_HOST" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
+            echo "::error::DEPLOY_SSH_HOST 含有非法字符"
+            exit 1
+          fi
+          if ! [[ "${DEPLOY_PATH:-/opt/new-api}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::DEPLOY_PATH 必须是绝对路径且只含字母、数字、. _ - /"
+            exit 1
+          fi
+          for pair in "DEPLOY_SSH_PORT:${DEPLOY_SSH_PORT:-22}" "DEPLOY_HOST_PORT:${DEPLOY_HOST_PORT:-3000}"; do
+            name=${pair%%:*}
+            value=${pair#*:}
+            if ! [[ "$value" =~ ^[0-9]+$ ]] || [ "$value" -lt 1 ] || [ "$value" -gt 65535 ]; then
+              echo "::error::${name} 必须是 1-65535 的端口号: ${value}"
+              exit 1
+            fi
+          done
+          for name in DEPLOY_DB_PASSWORD DEPLOY_REDIS_PASSWORD; do
+            if ! [[ "${!name}" =~ ^[0-9a-fA-F]+$ ]]; then
+              echo "::error::${name} 只能包含十六进制字符（建议 openssl rand -hex 24）"
+              exit 1
+            fi
+          done
+
+          server_ip="${DEPLOY_SERVER_IP:-$DEPLOY_SSH_HOST}"
+          if ! record_type=$(python3 - "$server_ip" <<'PY'
+          import ipaddress
+          import sys
+
+          try:
+              address = ipaddress.ip_address(sys.argv[1].strip())
+          except ValueError:
+              raise SystemExit(1)
+          print("AAAA" if address.version == 6 else "A")
+          PY
+          ); then
+            echo "::error::无法解析服务器 IP：${server_ip}。当 DEPLOY_SSH_HOST 不是 IP 字面量（例如跳板机）时必须设置 DEPLOY_SERVER_IP"
+            exit 1
+          fi
+
+          echo "server_ip=${server_ip}" >> "$GITHUB_OUTPUT"
+          echo "record_type=${record_type}" >> "$GITHUB_OUTPUT"
+          echo "DNS 记录: ${DEPLOY_DOMAIN} ${record_type} -> ${server_ip}"
+
+      - name: Set up SSH
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_SSH_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          eval "$(ssh-agent -s)" > /dev/null
+          printf '%s' "$DEPLOY_SSH_KEY" | ssh-add - > /dev/null
+          {
+            echo "SSH_AUTH_SOCK=${SSH_AUTH_SOCK}"
+            echo "SSH_AGENT_PID=${SSH_AGENT_PID}"
+          } >> "$GITHUB_ENV"
+          if [ -n "${DEPLOY_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$port" -H "$DEPLOY_SSH_HOST" >> ~/.ssh/known_hosts
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Remote preflight
+        id: preflight
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_SSH_PORT:-22}"
+          deploy_path="${DEPLOY_PATH:-/opt/new-api}"
+          ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -p "$port")
+
+          arch=$(ssh "${ssh_opts[@]}" "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" 'uname -m')
+          case "$arch" in
+            x86_64|amd64)
+              runner=ubuntu-latest
+              platform=linux/amd64
+              ;;
+            aarch64|arm64)
+              runner=ubuntu-24.04-arm
+              platform=linux/arm64
+              ;;
+            *)
+              echo "::error::不支持的服务器架构: ${arch}（仅支持 x86_64 / arm64）"
+              exit 1
+              ;;
+          esac
+
+          ssh "${ssh_opts[@]}" "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" \
+            "DEPLOY_PATH='${deploy_path}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          docker version > /dev/null || { echo "服务器缺少可用的 Docker Engine"; exit 1; }
+          docker compose version > /dev/null || { echo "服务器缺少 Docker Compose v2"; exit 1; }
+          mkdir -p "$DEPLOY_PATH"
+          [ -w "$DEPLOY_PATH" ] || { echo "DEPLOY_PATH 不可写，请改用 root 用户或更换 DEPLOY_PATH"; exit 1; }
+          free_kb=$(df -Pk "$DEPLOY_PATH" | awk 'NR == 2 { print $4 }')
+          if [ "${free_kb:-0}" -lt 2097152 ]; then
+            echo "DEPLOY_PATH 所在磁盘剩余空间不足 2 GB（剩余 $((free_kb / 1024)) MB）"
+            exit 1
+          fi
+          echo "docker: $(docker version --format '{{.Server.Version}}')"
+          echo "compose: $(docker compose version --short)"
+          echo "free: $((free_kb / 1024)) MB"
+          REMOTE
+
+          echo "runner=${runner}" >> "$GITHUB_OUTPUT"
+          echo "platform=${platform}" >> "$GITHUB_OUTPUT"
+          echo "服务器架构 ${arch} -> runner ${runner} / ${platform}"
+
+  deploy:
+    name: Build & deploy
+    needs: prepare
+    runs-on: ${{ needs.prepare.outputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Build image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          platforms: ${{ needs.prepare.outputs.platform }}
+          load: true
+          push: false
+          tags: new-api:${{ needs.prepare.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Set up SSH
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_SSH_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          eval "$(ssh-agent -s)" > /dev/null
+          printf '%s' "$DEPLOY_SSH_KEY" | ssh-add - > /dev/null
+          {
+            echo "SSH_AUTH_SOCK=${SSH_AUTH_SOCK}"
+            echo "SSH_AGENT_PID=${SSH_AGENT_PID}"
+          } >> "$GITHUB_ENV"
+          if [ -n "${DEPLOY_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$port" -H "$DEPLOY_SSH_HOST" >> ~/.ssh/known_hosts
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Copy deploy files
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          DEPLOY_HOST_PORT: ${{ vars.DEPLOY_HOST_PORT }}
+          DEPLOY_DB_PASSWORD: ${{ secrets.DEPLOY_DB_PASSWORD }}
+          DEPLOY_REDIS_PASSWORD: ${{ secrets.DEPLOY_REDIS_PASSWORD }}
+          DEPLOY_SESSION_SECRET: ${{ secrets.DEPLOY_SESSION_SECRET }}
+        run: |
+          set -euo pipefail
+          for name in DEPLOY_DB_PASSWORD DEPLOY_REDIS_PASSWORD; do
+            if ! [[ "${!name}" =~ ^[0-9a-fA-F]+$ ]]; then
+              echo "::error::${name} 只能包含十六进制字符"
+              exit 1
+            fi
+          done
+          port="${DEPLOY_SSH_PORT:-22}"
+          deploy_path="${DEPLOY_PATH:-/opt/new-api}"
+          ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15)
+          scp_opts=("${ssh_opts[@]}" -P "$port")
+
+          umask 077
+          {
+            echo "IMAGE_TAG=${IMAGE_TAG}"
+            echo "HOST_PORT=${DEPLOY_HOST_PORT:-3000}"
+            echo "DB_PASSWORD=${DEPLOY_DB_PASSWORD}"
+            echo "REDIS_PASSWORD=${DEPLOY_REDIS_PASSWORD}"
+            echo "SESSION_SECRET=${DEPLOY_SESSION_SECRET}"
+          } > deploy.env
+
+          scp "${scp_opts[@]}" .github/deploy/docker-compose.deploy.yml \
+            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST:${deploy_path}/docker-compose.deploy.yml"
+          scp "${scp_opts[@]}" deploy.env "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST:${deploy_path}/.env"
+          ssh "${ssh_opts[@]}" -p "$port" "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" "chmod 600 '${deploy_path}/.env'"
+
+      - name: Load image on server
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_SSH_PORT:-22}"
+          docker save "new-api:${IMAGE_TAG}" | gzip -1 | ssh \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -p "$port" \
+            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" 'gzip -dc | docker load'
+
+      - name: Deploy and wait for healthy
+        id: deploy
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_SSH_PORT:-22}"
+          deploy_path="${DEPLOY_PATH:-/opt/new-api}"
+          rc=0
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -p "$port" \
+            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" "DEPLOY_PATH='${deploy_path}' bash -s" <<'REMOTE' 2>&1 | tee deploy.log || rc=$?
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+          compose=(docker compose -p new-api-deploy -f docker-compose.deploy.yml --env-file .env)
+
+          prev_cid=$("${compose[@]}" ps -q new-api || true)
+          prev_image=""
+          if [ -n "$prev_cid" ]; then
+            prev_image=$(docker inspect -f '{{.Config.Image}}' "$prev_cid" || true)
+          fi
+          echo "PREV_IMAGE=${prev_image}"
+
+          "${compose[@]}" up -d --remove-orphans --timeout 180
+
+          cid=$("${compose[@]}" ps -q new-api)
+          if [ -z "$cid" ]; then
+            echo "new-api 容器未启动"
+            exit 1
+          fi
+          status=starting
+          state=running
+          for _ in $(seq 1 60); do
+            status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" || echo unknown)
+            state=$(docker inspect -f '{{.State.Status}}' "$cid" || echo unknown)
+            if [ "$status" = healthy ]; then
+              echo "HEALTHY"
+              exit 0
+            fi
+            if [ "$status" = unhealthy ] || [ "$state" != running ]; then
+              break
+            fi
+            sleep 5
+          done
+          echo "HEALTH_FAILED status=${status} state=${state}"
+          exit 1
+          REMOTE
+
+          prev_image=$(sed -n 's/^PREV_IMAGE=//p' deploy.log | tail -n 1)
+          echo "prev_image=${prev_image}" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::部署失败或健康检查未通过（exit ${rc}）"
+            exit 1
+          fi
+
+      - name: Rollback on failure
+        if: failure() && steps.deploy.outcome == 'failure'
+        shell: bash
+        env:
+          PREV_IMAGE: ${{ steps.deploy.outputs.prev_image }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_SSH_PORT:-22}"
+          deploy_path="${DEPLOY_PATH:-/opt/new-api}"
+          if [ -z "${PREV_IMAGE:-}" ]; then
+            echo "::error::没有可回滚的上一个镜像（首次部署），服务保持当前状态"
+            exit 1
+          fi
+          if ! [[ "$PREV_IMAGE" =~ ^[A-Za-z0-9._/:@-]+$ ]]; then
+            echo "::error::上一个镜像引用非法: ${PREV_IMAGE}"
+            exit 1
+          fi
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -p "$port" \
+            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" \
+            "DEPLOY_PATH='${deploy_path}' PREV_IMAGE='${PREV_IMAGE}' bash -s" <<'REMOTE'
+          set -uo pipefail
+          cd "$DEPLOY_PATH" || exit 1
+          cp .env .env.rollback
+          sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${PREV_IMAGE}|" .env.rollback
+          if ! docker compose -p new-api-deploy -f docker-compose.deploy.yml --env-file .env.rollback \
+            up -d --timeout 180; then
+            echo "ROLLBACK_FAILED"
+          fi
+          docker compose -p new-api-deploy -f docker-compose.deploy.yml --env-file .env \
+            logs --tail 100 new-api || true
+          rm -f .env.rollback
+          REMOTE
+          echo "::error::健康检查未通过，已回滚到 ${PREV_IMAGE}（回滚只恢复镜像，不恢复数据库结构）"
+          exit 1
+
+      - name: Clean up old images
+        if: success()
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_SSH_PORT:-22}"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -p "$port" \
+            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" "IMAGE_TAG='${IMAGE_TAG}' bash -s" <<'REMOTE'
+          set -uo pipefail
+          current="new-api:${IMAGE_TAG}"
+          docker images --format '{{.Repository}}:{{.Tag}}' new-api | while read -r ref; do
+            case "$ref" in
+              new-api:deploy-*) ;;
+              *) continue ;;
+            esac
+            if [ "$ref" = "$current" ]; then
+              continue
+            fi
+            docker rmi "$ref" || true
+          done
+          REMOTE
+
+      - name: Deployment summary
+        if: success()
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_DOMAIN: ${{ secrets.DEPLOY_DOMAIN }}
+          DEPLOY_HOST_PORT: ${{ vars.DEPLOY_HOST_PORT }}
+        run: |
+          set -euo pipefail
+          port="${DEPLOY_HOST_PORT:-3000}"
+          {
+            echo "### 部署完成"
+            echo ""
+            echo "- 服务器: \`${DEPLOY_SSH_HOST}\`"
+            echo "- 镜像: \`new-api:${IMAGE_TAG}\`"
+            echo "- 健康检查: \`healthy\`"
+            echo "- 访问地址: \`http://${DEPLOY_DOMAIN}:${port}\`（DNS 解析由后续 job 完成）"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  dns:
+    name: Update DNS record
+    needs: [prepare, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Update DNS record
+        shell: bash
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ZONE_ID: ${{ vars.CF_ZONE_ID }}
+          DEPLOY_DOMAIN: ${{ secrets.DEPLOY_DOMAIN }}
+          RECORD_TYPE: ${{ needs.prepare.outputs.record_type }}
+          SERVER_IP: ${{ needs.prepare.outputs.server_ip }}
+        run: |
+          set -euo pipefail
+          api="https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records"
+          auth=(-H "Authorization: Bearer ${CF_API_TOKEN}" -H "Content-Type: application/json")
+
+          http_code=$(curl -sS -o cf_query.json -w '%{http_code}' -G "$api" \
+            --data-urlencode "type=${RECORD_TYPE}" \
+            --data-urlencode "name=${DEPLOY_DOMAIN}" \
+            "${auth[@]}")
+          if [ "$http_code" != "200" ]; then
+            echo "::error::查询 Cloudflare DNS 记录失败（HTTP ${http_code}）: $(jq -r '[.errors[]?.message] | join("; ")' cf_query.json)"
+            exit 1
+          fi
+          if [ "$(jq -r '.success' cf_query.json)" != "true" ]; then
+            echo "::error::Cloudflare 查询失败: $(jq -r '[.errors[]?.message] | join("; ")' cf_query.json)"
+            exit 1
+          fi
+          record_id=$(jq -r '.result[0].id // empty' cf_query.json)
+
+          body=$(jq -n \
+            --arg type "$RECORD_TYPE" \
+            --arg name "$DEPLOY_DOMAIN" \
+            --arg content "$SERVER_IP" \
+            '{type: $type, name: $name, content: $content, ttl: 60, proxied: false}')
+
+          if [ -n "$record_id" ]; then
+            echo "更新已有记录 ${record_id}"
+            method=PUT
+            url="${api}/${record_id}"
+          else
+            echo "创建新记录"
+            method=POST
+            url="$api"
+          fi
+
+          http_code=$(curl -sS -o cf_result.json -w '%{http_code}' -X "$method" "$url" \
+            "${auth[@]}" --data "$body")
+          if [ "$http_code" != "200" ]; then
+            echo "::error::写入 Cloudflare DNS 记录失败（HTTP ${http_code}）: $(jq -r '[.errors[]?.message] | join("; ")' cf_result.json)"
+            exit 1
+          fi
+          if [ "$(jq -r '.success' cf_result.json)" != "true" ] \
+            || [ "$(jq -r '.result.content' cf_result.json)" != "$SERVER_IP" ]; then
+            echo "::error::Cloudflare 返回结果不符合预期: $(jq -r '[.errors[]?.message] | join("; ")' cf_result.json)"
+            exit 1
+          fi
+          echo "DNS 记录已写入: ${DEPLOY_DOMAIN} ${RECORD_TYPE} ${SERVER_IP}"
+
+      - name: Verify resolution
+        shell: bash
+        env:
+          DEPLOY_DOMAIN: ${{ secrets.DEPLOY_DOMAIN }}
+          RECORD_TYPE: ${{ needs.prepare.outputs.record_type }}
+          SERVER_IP: ${{ needs.prepare.outputs.server_ip }}
+        run: |
+          set -euo pipefail
+          command -v dig > /dev/null || sudo apt-get install -y dnsutils
+
+          normalize() {
+            python3 -c 'import ipaddress, sys; print(ipaddress.ip_address(sys.argv[1].strip()))' "$1" 2>/dev/null || true
+          }
+          expected=$(normalize "$SERVER_IP")
+          resolved=""
+          for attempt in $(seq 1 30); do
+            answer=$(dig +short "@1.1.1.1" "$DEPLOY_DOMAIN" "$RECORD_TYPE" | head -n 1)
+            if [ -n "$answer" ] && [ "$(normalize "$answer")" = "$expected" ]; then
+              resolved="$answer"
+              break
+            fi
+            echo "第 ${attempt} 次查询: ${answer:-无结果}"
+            sleep 10
+          done
+          if [ -z "$resolved" ]; then
+            echo "::error::5 分钟内公共解析器仍未返回 ${SERVER_IP}，请确认域名 NS 已指向 Cloudflare 且 Zone 处于 Active"
+            exit 1
+          fi
+          {
+            echo "### DNS 解析完成"
+            echo ""
+            echo "- 域名: \`${DEPLOY_DOMAIN}\`"
+            echo "- 记录类型: \`${RECORD_TYPE}\`"
+            echo "- 目标 IP: \`${resolved}\`"
+            echo "- 验证: \`dig +short @1.1.1.1 ${DEPLOY_DOMAIN} ${RECORD_TYPE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
